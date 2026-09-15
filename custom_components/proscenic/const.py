@@ -27,6 +27,15 @@ DEFAULT_AUTO_DISCOVER_IP = True
 # seconds
 REMEMBER_FAN_SPEED_DELAY = 6
 
+# Robustezza di rete
+# Tetto massimo per una singola chiamata tinytuya (che e' bloccante).
+DEFAULT_COMMAND_TIMEOUT_S = 10
+# Timeout e retry interni al socket tinytuya.
+SOCKET_TIMEOUT_S = 5
+SOCKET_RETRY_LIMIT = 1
+# Fallimenti consecutivi dopo i quali si ricostruisce la connessione.
+FAILURES_BEFORE_RECONNECT = 2
+
 # DPS (850T)
 DP_POWER = 1
 DP_FAULT = 11

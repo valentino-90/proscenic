@@ -7,8 +7,9 @@ from typing import Any, Optional
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import ProscenicApi, discover_ip_by_device_id
+from .api import ProscenicApi, ProscenicApiError, discover_ip_by_device_id
 from .const import (
+    FAILURES_BEFORE_RECONNECT,
     DP_BATTERY,
     DP_BRUSH_HEALTH,
     DP_CLEAN_AREA,
@@ -54,30 +55,68 @@ class ProscenicCoordinator(DataUpdateCoordinator[ProscenicState]):
         super().__init__(hass=hass, logger=_LOGGER, name="proscenic")
         self.api = api
         self.auto_discover_ip: bool = True
+        self._consecutive_failures: int = 0
 
     async def _async_update_data(self) -> ProscenicState:
         try:
-            return await self._fetch_once()
+            state = await self._fetch_once()
         except Exception as exc:
-            # Enterprise: se abilitato, prova rediscovery IP e ritenta una volta
-            if self.auto_discover_ip:
-                new_ip = await discover_ip_by_device_id(self.api.device_id, timeout_s=6)
-                if new_ip and new_ip != self.api.host:
-                    _LOGGER.warning(
-                        "Proscenic: IP cambiato %s -> %s, ricostruisco il device e ritento",
-                        self.api.host,
-                        new_ip,
-                    )
-                    self.api.update_host(new_ip)
-                    try:
-                        return await self._fetch_once()
-                    except Exception as exc2:
-                        raise UpdateFailed(str(exc2)) from exc2
-            raise UpdateFailed(str(exc)) from exc
+            self._consecutive_failures += 1
+            _LOGGER.debug(
+                "Proscenic: aggiornamento fallito (%d consecutivi): %s",
+                self._consecutive_failures,
+                exc,
+            )
+            return await self._recover(exc)
+
+        if self._consecutive_failures:
+            _LOGGER.info(
+                "Proscenic: comunicazione ripristinata dopo %d tentativi falliti",
+                self._consecutive_failures,
+            )
+            self._consecutive_failures = 0
+        return state
+
+    async def _recover(self, exc: Exception) -> ProscenicState:
+        """Riprova: prima ricostruendo la connessione, poi cercando un nuovo IP."""
+        # 1) La connessione corrente puo' essere inservibile: ricostruiscila.
+        if self._consecutive_failures >= FAILURES_BEFORE_RECONNECT:
+            _LOGGER.warning(
+                "Proscenic: %d fallimenti consecutivi, ricostruisco la connessione a %s",
+                self._consecutive_failures,
+                self.api.host,
+            )
+            await self.hass.async_add_executor_job(self.api.reconnect)
+            try:
+                return await self._fetch_once()
+            except Exception as exc_retry:
+                exc = exc_retry
+
+        # 2) Il dispositivo potrebbe aver cambiato IP.
+        if self.auto_discover_ip:
+            new_ip = await discover_ip_by_device_id(self.api.device_id, timeout_s=6)
+            if new_ip and new_ip != self.api.host:
+                _LOGGER.warning(
+                    "Proscenic: IP cambiato %s -> %s, ricostruisco il device e ritento",
+                    self.api.host,
+                    new_ip,
+                )
+                await self.hass.async_add_executor_job(self.api.update_host, new_ip)
+                try:
+                    return await self._fetch_once()
+                except Exception as exc_retry:
+                    raise UpdateFailed(str(exc_retry)) from exc_retry
+
+        raise UpdateFailed(str(exc)) from exc
 
     async def _fetch_once(self) -> ProscenicState:
         payload = await self.api.status()
-        dps = (payload or {}).get("dps", {}) or {}
+        dps = payload.get("dps")
+        if not dps:
+            # Senza questo controllo una risposta vuota diventa uno stato valido con
+            # tutti i campi a None: le entita finiscono in "unknown" e nessun errore
+            # viene mai segnalato.
+            raise ProscenicApiError(f"risposta priva di dps: {payload!r}")
 
         def get(dp: int) -> Any:
             return dps.get(str(dp))

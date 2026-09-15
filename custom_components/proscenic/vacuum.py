@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from enum import Enum, IntFlag
 from typing import Any, Optional
 
@@ -21,6 +22,8 @@ from .const import (
 )
 from .coordinator import ProscenicCoordinator, ProscenicState
 from .entity import ProscenicEntity
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class Fault(IntFlag):
@@ -277,6 +280,14 @@ class ProscenicVacuum(ProscenicEntity, StateVacuumEntity):
 
         async def _job():
             await asyncio.sleep(REMEMBER_FAN_SPEED_DELAY)
-            await self.coordinator.api.set_dp(DP_FAN_SPEED, self._stored_fan_speed)
+            try:
+                await self.coordinator.api.set_dp(DP_FAN_SPEED, self._stored_fan_speed)
+            except Exception as exc:
+                # Task in background: senza questo except l'errore diventa
+                # "Task exception was never retrieved" e resta invisibile.
+                _LOGGER.warning(
+                    "Proscenic: ripristino della potenza di aspirazione non riuscito: %s",
+                    exc,
+                )
 
         self.hass.async_create_task(_job())
